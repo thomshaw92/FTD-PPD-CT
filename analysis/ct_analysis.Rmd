@@ -1,0 +1,1112 @@
+---
+title: "Longitudinal CT-derived Brain Atrophy in bvFTD vs Phenocopies"
+subtitle: "Statistical Analysis Pipeline"
+author: "Shaw et al."
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+<!--
+  DESCRIPTION
+  ===========
+  Reproducible analysis pipeline for:
+    "Differentiating behavioural variant frontotemporal dementia from
+     phenocopies using longitudinal CT-derived brain atrophy"
+
+  This R Markdown document performs the full statistical analysis reported
+  in the manuscript, from data loading through ROC analysis and figure
+  generation. It is designed to be self-contained and reproducible.
+
+  REQUIRED INPUT FILES (place in ../data/)
+  ========================================
+  1. CT-Data-final-2026.csv
+       - One row per subject x session (ses-01, ses-02)
+       - Columns: subject, session, AcquisitionDate (dd/mm/yyyy),
+         Dx-group-final (FTD|PPD), FastSurfer ROI volumes (lh_*_volume,
+         rh_*_volume), EstimatedTotalIntraCranialVol, BrainSegVolNotVent,
+         Age-S1, Age-clinic, Age-sx-onset, ACE-III, IBQ-sx-dur, PatientSex
+
+  2. fsqc-results.csv
+       - FastSurfer QC output, one row per scan
+       - Columns: subject (e.g. sub-031P_ses-01), wm_snr_orig,
+         gm_snr_orig, con_snr_lh, con_snr_rh, n_outlier_norms
+
+  3. ct_sizes.csv
+       - CT voxel dimensions extracted from NIfTI headers
+       - Columns: subject, resolution (e.g. "0.5x0.5x0.625"), size, sizeMb
+
+  OUTPUT FILES (saved to working directory)
+  =========================================
+  - table3_group_comparisons.csv      Table 3: primary group comparisons
+  - table4_ancova_model1.csv          Table 4: ANCOVA Model 1 (Dx + age)
+  - table_ancova_model2.csv           ANCOVA Model 2 (Dx + age + interval)
+  - table5_diagnostic_performance.csv Table 5: ROC diagnostic metrics
+  - table_optimism_corrected.csv      Optimism-corrected AUC/sens/spec
+  - delta_data.csv                    Subject-level annualised change data
+  - figure2_combined.png/.pdf         Figure 2 (2x2: boxplots + scatter)
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+# Required packages
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(effsize)    # Hedges' g
+library(pROC)       # ROC analysis
+library(binom)      # Wilson CIs for diagnostic metrics
+library(ggplot2)
+library(patchwork)  # Multi-panel figures
+library(gt)         # Formatted tables
+library(broom)
+
+set.seed(42)  # Reproducibility for bootstrap procedures
+```
+
+# 1. Data Loading and Preparation
+
+Load the longitudinal CT-derived volumetric data. Each subject has two
+sessions (ses-01 = baseline, ses-02 = follow-up). The data were produced by
+SynthSR (CT-to-synthetic-MRI) followed by FastSurfer (longitudinal stream)
+for cortical parcellation.
+
+```{r load-data}
+data_dir <- "../data"
+
+df <- read_csv(file.path(data_dir, "CT-Data-final-2026.csv"),
+               show_col_types = FALSE) %>%
+  rename(Dx_group_final = `Dx-group-final`) %>%
+  mutate(AcquisitionDate = as.Date(AcquisitionDate, format = "%d/%m/%Y"))
+
+cat("Rows:", nrow(df), " Columns:", ncol(df), "\n")
+cat("Subjects:", n_distinct(df$subject), "\n")
+table(df$Dx_group_final, df$session)
+```
+
+```{r sanity-checks}
+# Acquisition date ranges per group and session
+df %>%
+  group_by(Dx_group_final, session) %>%
+  summarise(min_date = min(AcquisitionDate, na.rm = TRUE),
+            max_date = max(AcquisitionDate, na.rm = TRUE),
+            .groups = "drop") %>%
+  print()
+
+# FastSurfer longitudinal stream produces a single template-based eTIV
+# per subject. Verify it is identical across sessions.
+etiv_check <- df %>%
+  group_by(subject) %>%
+  summarise(etiv_unique = n_distinct(EstimatedTotalIntraCranialVol),
+            .groups = "drop")
+cat("eTIV identical across sessions:", all(etiv_check$etiv_unique == 1), "\n")
+if (!all(etiv_check$etiv_unique == 1)) {
+  warning("eTIV differs between sessions for some subjects!")
+  print(etiv_check %>% filter(etiv_unique > 1))
+}
+
+# Check for missing ROI values
+roi_cols <- grep("^(lh|rh)_.*_volume$", names(df), value = TRUE)
+na_counts <- colSums(is.na(df[roi_cols]))
+cat("ROI columns with NAs:", sum(na_counts > 0), "\n")
+if (sum(na_counts > 0) > 0) print(na_counts[na_counts > 0])
+
+# Retain only subjects with both timepoints
+both <- df %>%
+  group_by(subject) %>%
+  filter(all(c("ses-01", "ses-02") %in% session)) %>%
+  ungroup()
+cat("Subjects with both sessions:", n_distinct(both$subject), "\n")
+```
+
+# 2. Define Regions of Interest
+
+Composite frontotemporal regions follow the parcellation scheme in Table 2
+of the manuscript. All volumes are bilateral (sum of left + right hemisphere).
+
+- **aF**: anterior frontal (5 ROIs)
+- **aT**: anterior temporal (6 ROIs)
+- **wF**: whole frontal (12 ROIs, superset of aF)
+- **wT**: whole temporal (8 ROIs, superset of aT)
+- **aFT** = aF + aT; **wFT** = wF + wT
+
+```{r roi-definition}
+# Anterior frontal
+af_regions <- c("rostralmiddlefrontal", "rostralanteriorcingulate",
+                "superiorfrontal", "medialorbitofrontal",
+                "lateralorbitofrontal")
+
+# Anterior temporal
+at_regions <- c("entorhinal", "parahippocampal", "fusiform",
+                "inferiortemporal", "middletemporal", "superiortemporal")
+
+# Whole frontal
+wf_regions <- c("caudalmiddlefrontal", "rostralmiddlefrontal",
+                "superiorfrontal", "medialorbitofrontal",
+                "lateralorbitofrontal", "parsopercularis", "parsorbitalis",
+                "parstriangularis", "precentral", "paracentral",
+                "rostralanteriorcingulate", "caudalanteriorcingulate")
+
+# Whole temporal
+wt_regions <- c("entorhinal", "parahippocampal", "fusiform",
+                "inferiortemporal", "middletemporal", "superiortemporal",
+                "supramarginal", "transversetemporal")
+
+# Helper: generate bilateral column names from region names
+bilat_cols <- function(regions) {
+  c(paste0("lh_", regions, "_volume"), paste0("rh_", regions, "_volume"))
+}
+
+af_cols <- bilat_cols(af_regions)
+at_cols <- bilat_cols(at_regions)
+wf_cols <- bilat_cols(wf_regions)
+wt_cols <- bilat_cols(wt_regions)
+
+# Verify all expected columns exist in the data
+all_roi <- c(af_cols, at_cols, wf_cols, wt_cols)
+missing_rois <- setdiff(all_roi, names(df))
+if (length(missing_rois) > 0) {
+  warning("Missing ROI columns: ", paste(missing_rois, collapse = ", "))
+} else {
+  cat("All", length(all_roi), "ROI columns found in data.\n")
+}
+
+# Compute bilateral composite volumes
+# na.rm = FALSE: any missing ROI will propagate NA (fail loudly)
+df_regional <- df %>%
+  mutate(
+    eTIV = EstimatedTotalIntraCranialVol,
+    aF_vol = rowSums(across(all_of(af_cols)), na.rm = FALSE),
+    aT_vol = rowSums(across(all_of(at_cols)), na.rm = FALSE),
+    wF_vol = rowSums(across(all_of(wf_cols)), na.rm = FALSE),
+    wT_vol = rowSums(across(all_of(wt_cols)), na.rm = FALSE),
+    aFT_vol = aF_vol + aT_vol,
+    wFT_vol = wF_vol + wT_vol
+  )
+
+cat("Rows with NA in aFT_vol:", sum(is.na(df_regional$aFT_vol)), "\n")
+cat("Rows with NA in wFT_vol:", sum(is.na(df_regional$wFT_vol)), "\n")
+```
+
+# 3. Compute Annualised Change
+
+For each subject, compute annualised change in eTIV-normalised
+frontotemporal volume:
+
+$$\Delta(\text{ratio}) = \frac{\text{ratio}_{tp2} - \text{ratio}_{tp1}}{\text{years\_between}}$$
+
+where $\text{ratio} = \text{regional\_volume} / \text{eTIV}$ and
+$\text{years\_between} = (\text{date}_{tp2} - \text{date}_{tp1}) / 365.25$.
+
+A single template-based eTIV is used for both timepoints (biologically
+fixed in adults; per-session estimation would introduce segmentation noise).
+
+```{r annualised-change}
+tp1 <- df_regional %>% filter(session == "ses-01")
+tp2 <- df_regional %>% filter(session == "ses-02")
+
+delta_df <- tp1 %>%
+  select(subject, Dx_group_final, AcquisitionDate,
+         aFT_vol, wFT_vol, eTIV,
+         `Age-S1`, `Age-clinic`, `Age-sx-onset`) %>%
+  rename_with(~ paste0(.x, "_tp1"),
+              -c(subject, Dx_group_final, `Age-S1`, `Age-clinic`, `Age-sx-onset`)) %>%
+  inner_join(
+    tp2 %>%
+      select(subject, AcquisitionDate, aFT_vol, wFT_vol, eTIV) %>%
+      rename_with(~ paste0(.x, "_tp2"), -subject),
+    by = "subject"
+  ) %>%
+  mutate(
+    years_between = as.numeric(AcquisitionDate_tp2 - AcquisitionDate_tp1) / 365.25,
+    age_at_baseline = `Age-S1`,
+    # Primary outcome measures: annualised change in eTIV-normalised volume
+    delta_aFT_eTIV = (aFT_vol_tp2 - aFT_vol_tp1) / eTIV_tp1 / years_between,
+    delta_wFT_eTIV = (wFT_vol_tp2 - wFT_vol_tp1) / eTIV_tp1 / years_between,
+    # Annualised percent change (for clinical interpretability)
+    pct_wFT_per_year = ((wFT_vol_tp2 - wFT_vol_tp1) / wFT_vol_tp1) /
+                        years_between * 100,
+    pct_aFT_per_year = ((aFT_vol_tp2 - aFT_vol_tp1) / aFT_vol_tp1) /
+                        years_between * 100
+  ) %>%
+  filter(is.finite(years_between), years_between > 0)
+
+cat("N subjects with both timepoints:", nrow(delta_df), "\n")
+cat("Imaging interval: ",
+    sprintf("%.2f - %.2f years (mean %.2f)\n",
+            min(delta_df$years_between),
+            max(delta_df$years_between),
+            mean(delta_df$years_between)))
+
+# Sanity check: published bvFTD atrophy rates are ~2-3%/year
+delta_df %>%
+  group_by(Dx_group_final) %>%
+  summarise(
+    n = n(),
+    mean_pct = mean(pct_wFT_per_year),
+    sd_pct = sd(pct_wFT_per_year),
+    median_pct = median(pct_wFT_per_year),
+    .groups = "drop"
+  ) %>%
+  print()
+```
+
+# 4. Descriptive Statistics (Table 1)
+
+Demographics and clinical characteristics by diagnostic group. Continuous
+variables are tested for normality (Shapiro-Wilk) and compared with Welch's
+t-test (if normal) or Mann-Whitney U (if non-normal). Sex is compared with
+chi-squared test.
+
+```{r table1}
+demo <- tp1 %>%
+  select(subject, Dx_group_final, PatientSex, `Age-sx-onset`, `Age-clinic`,
+         `ACE-III`, `IBQ-sx-dur`) %>%
+  inner_join(delta_df %>% select(subject, years_between, age_at_baseline),
+             by = "subject")
+
+# Sex distribution: chi-squared test
+sex_tab <- table(demo$Dx_group_final, demo$PatientSex)
+cat("Sex distribution:\n")
+print(sex_tab)
+sex_test <- chisq.test(sex_tab)
+cat(sprintf("Chi-squared: X2=%.2f, p=%.4f\n\n",
+            sex_test$statistic, sex_test$p.value))
+
+# Continuous variables: normality -> Welch t or Mann-Whitney U
+cont_vars <- list(
+  "Age at symptom onset"    = "Age-sx-onset",
+  "Age at clinic presentation" = "Age-clinic",
+  "ACE-III"                 = "ACE-III",
+  "Symptom duration"        = "IBQ-sx-dur",
+  "Imaging interval (years)" = "years_between",
+  "Age at baseline scan"    = "age_at_baseline"
+)
+
+table1_rows <- list()
+for (label in names(cont_vars)) {
+  col <- cont_vars[[label]]
+  ftd_vals <- demo %>% filter(Dx_group_final == "FTD") %>%
+    pull(!!sym(col)) %>% na.omit()
+  ppd_vals <- demo %>% filter(Dx_group_final == "PPD") %>%
+    pull(!!sym(col)) %>% na.omit()
+
+  sw_ftd <- if (length(ftd_vals) >= 3) shapiro.test(ftd_vals) else list(p.value = 0)
+  sw_ppd <- if (length(ppd_vals) >= 3) shapiro.test(ppd_vals) else list(p.value = 0)
+  normal <- sw_ftd$p.value > 0.05 & sw_ppd$p.value > 0.05
+
+  if (normal) {
+    test <- t.test(ftd_vals, ppd_vals)
+    test_name <- "Welch t"
+    ftd_str <- sprintf("%.1f +/- %.1f", mean(ftd_vals), sd(ftd_vals))
+    ppd_str <- sprintf("%.1f +/- %.1f", mean(ppd_vals), sd(ppd_vals))
+  } else {
+    test <- wilcox.test(ftd_vals, ppd_vals, exact = FALSE)
+    test_name <- "MWU"
+    ftd_str <- sprintf("%.1f (%.1f-%.1f)",
+                       median(ftd_vals), min(ftd_vals), max(ftd_vals))
+    ppd_str <- sprintf("%.1f (%.1f-%.1f)",
+                       median(ppd_vals), min(ppd_vals), max(ppd_vals))
+  }
+
+  cat(sprintf("%s (%s): FTD %s, PPD %s, p = %.4f\n",
+              label, test_name, ftd_str, ppd_str, test$p.value))
+
+  table1_rows[[label]] <- data.frame(
+    Variable = label, FTD = ftd_str, PPD = ppd_str,
+    Test = test_name, p = test$p.value, stringsAsFactors = FALSE
+  )
+}
+
+table1_df <- bind_rows(table1_rows)
+```
+
+```{r table1-gt}
+table1_df %>%
+  mutate(p = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))) %>%
+  gt() %>%
+  tab_header(title = "Table 1. Demographics and clinical characteristics") %>%
+  cols_label(Variable = "Variable", FTD = "bvFTD", PPD = "Phenocopy",
+             Test = "Test", p = "p-value")
+```
+
+# 5. CT Acquisition Quality Correlations
+
+Assess the relationship between CT voxel dimensions and synthetic MRI
+quality metrics from the FastSurfer QC (FSQC) pipeline. This analysis
+uses only scans from the final analytical cohort.
+
+```{r quality-correlations}
+fsqc <- read_csv(file.path(data_dir, "fsqc-results.csv"),
+                 show_col_types = FALSE)
+fsqc <- fsqc %>%
+  mutate(overall_snr = (wm_snr_orig + gm_snr_orig) / 2)
+
+cat("fsqc data:", nrow(fsqc), "scans\n\n")
+
+# Summarise quality metrics
+qc_summary_cols <- c("wm_snr_orig", "gm_snr_orig", "overall_snr",
+                      "con_snr_lh", "con_snr_rh", "n_outlier_norms")
+qc_labels <- c("WM SNR", "GM SNR", "Overall SNR (mean WM+GM)",
+                "LH CNR", "RH CNR", "N outlier norms")
+
+cat("Quality metric summaries:\n")
+for (i in seq_along(qc_summary_cols)) {
+  vals <- fsqc[[qc_summary_cols[i]]]
+  vals <- vals[!is.na(vals)]
+  cat(sprintf("  %s: mean=%.2f, sd=%.2f, range=[%.2f, %.2f], n=%d\n",
+              qc_labels[i], mean(vals), sd(vals),
+              min(vals), max(vals), length(vals)))
+}
+
+cat("\nInter-metric Pearson correlations:\n")
+qc_mat <- fsqc[, qc_summary_cols] %>% drop_na()
+cor_mat <- cor(qc_mat, use = "pairwise.complete.obs")
+print(round(cor_mat, 2))
+
+# --- Voxel volume vs quality metrics ---
+# Compute voxel volume from NIfTI header resolution strings
+ct_sizes <- read_csv(file.path(data_dir, "ct_sizes.csv"),
+                     show_col_types = FALSE)
+ct_sizes <- ct_sizes %>%
+  distinct(subject, .keep_all = TRUE) %>%
+  mutate(
+    res_parts = strsplit(resolution, "x"),
+    voxel_vol = sapply(res_parts, function(x) prod(as.numeric(x)))
+  ) %>%
+  select(subject, voxel_vol)
+
+# Match to final cohort only
+ct_sizes <- ct_sizes %>%
+  mutate(subj_base = sub("_ses-\\d+$", "", subject))
+
+final_subjects <- unique(both$subject)
+ct_final <- ct_sizes %>%
+  filter(subj_base %in% final_subjects,
+         grepl("ses-0[12]$", subject))
+
+# Merge voxel volume with FSQC metrics
+qc_merged <- ct_final %>%
+  inner_join(fsqc, by = "subject")
+
+cat(sprintf("\n\nVoxel volume vs quality metrics (n = %d scans, %d subjects):\n",
+            nrow(qc_merged), n_distinct(qc_merged$subj_base)))
+
+voxel_cor_cols <- c("n_outlier_norms", "overall_snr", "wm_snr_orig",
+                     "gm_snr_orig", "con_snr_lh", "con_snr_rh")
+voxel_cor_labels <- c("N outlier norms", "Mean SNR", "WM SNR",
+                       "GM SNR", "CNR LH", "CNR RH")
+
+for (i in seq_along(voxel_cor_cols)) {
+  valid <- qc_merged %>%
+    select(voxel_vol, all_of(voxel_cor_cols[i])) %>%
+    drop_na()
+  ct <- cor.test(valid$voxel_vol, valid[[voxel_cor_cols[i]]],
+                 method = "pearson")
+  sig <- ifelse(ct$p.value < 0.05, "*", " (NS)")
+  cat(sprintf("  %-20s r = %.2f, p = %s%s\n",
+              voxel_cor_labels[i], ct$estimate,
+              ifelse(ct$p.value < 0.001, "<0.001",
+                     sprintf("%.3f", ct$p.value)),
+              sig))
+}
+```
+
+# 6. Annualised Atrophy Group Comparisons
+
+Primary analysis: compare annualised change in eTIV-normalised
+frontotemporal volume between FTD and phenocopy groups. For each measure:
+
+1. Shapiro-Wilk test for normality per group
+2. Welch's t-test and Wilcoxon rank-sum (both computed; primary test
+   selected based on normality and agreement)
+3. Hedges' g with 95% CI (small-sample corrected Cohen's d)
+4. Benjamini-Hochberg FDR correction across the two primary tests
+
+```{r group-comparisons}
+delta_cols <- c("delta_aFT_eTIV", "delta_wFT_eTIV")
+delta_labels <- c("Delta(aFT/eTIV)", "Delta(wFT/eTIV)")
+
+results <- list()
+raw_p <- numeric(2)
+table3_rows <- list()
+
+for (i in seq_along(delta_cols)) {
+  col <- delta_cols[i]
+  ftd_vals <- delta_df %>% filter(Dx_group_final == "FTD") %>%
+    pull(!!sym(col))
+  ppd_vals <- delta_df %>% filter(Dx_group_final == "PPD") %>%
+    pull(!!sym(col))
+
+  sw_ftd <- shapiro.test(ftd_vals)
+  sw_ppd <- shapiro.test(ppd_vals)
+
+  t_res <- t.test(ftd_vals, ppd_vals)
+  w_res <- wilcox.test(ftd_vals, ppd_vals, exact = FALSE)
+  g_res <- cohen.d(ftd_vals, ppd_vals, hedges.correction = TRUE)
+
+  # Use Wilcoxon as primary when normality is violated or when t and
+  # Wilcoxon disagree by more than one significance tier
+  non_normal <- sw_ftd$p.value < 0.05 | sw_ppd$p.value < 0.05
+  sig_tier <- function(p) {
+    ifelse(p < 0.001, 3, ifelse(p < 0.01, 2, ifelse(p < 0.05, 1, 0)))
+  }
+  tier_disagree <- abs(sig_tier(t_res$p.value) - sig_tier(w_res$p.value)) > 1
+  use_wilcoxon <- non_normal | tier_disagree
+  primary_p <- ifelse(use_wilcoxon, w_res$p.value, t_res$p.value)
+  raw_p[i] <- primary_p
+
+  cat(sprintf("\n%s:\n", delta_labels[i]))
+  cat(sprintf("  Shapiro: FTD p=%.4f, PPD p=%.4f%s\n",
+              sw_ftd$p.value, sw_ppd$p.value,
+              ifelse(non_normal, " [non-normal]", "")))
+  cat(sprintf("  FTD: mean=%.6f, sd=%.6f\n", mean(ftd_vals), sd(ftd_vals)))
+  cat(sprintf("  PPD: mean=%.6f, sd=%.6f\n", mean(ppd_vals), sd(ppd_vals)))
+  cat(sprintf("  Welch t=%.3f, p=%.4f\n", t_res$statistic, t_res$p.value))
+  cat(sprintf("  Wilcoxon W=%.0f, p=%.4f\n", w_res$statistic, w_res$p.value))
+  cat(sprintf("  Hedges' g=%.2f [95%% CI: %.2f, %.2f]\n",
+              g_res$estimate, g_res$conf.int[1], g_res$conf.int[2]))
+  cat(sprintf("  Primary test: %s\n",
+              ifelse(use_wilcoxon, "Wilcoxon", "Welch t")))
+
+  results[[i]] <- list(
+    label = delta_labels[i], g = g_res, t = t_res, w = w_res,
+    sw_ftd = sw_ftd, sw_ppd = sw_ppd, use_wilcoxon = use_wilcoxon
+  )
+
+  table3_rows[[i]] <- data.frame(
+    Measure = delta_labels[i],
+    FTD_mean = mean(ftd_vals), FTD_sd = sd(ftd_vals),
+    PPD_mean = mean(ppd_vals), PPD_sd = sd(ppd_vals),
+    Welch_t = as.numeric(t_res$statistic), Welch_p = t_res$p.value,
+    Wilcoxon_W = as.numeric(w_res$statistic), Wilcoxon_p = w_res$p.value,
+    Hedges_g = g_res$estimate,
+    g_CI_lo = g_res$conf.int[1], g_CI_hi = g_res$conf.int[2],
+    Primary_test = ifelse(use_wilcoxon, "Wilcoxon", "Welch t"),
+    Primary_p = primary_p, stringsAsFactors = FALSE
+  )
+}
+
+# Benjamini-Hochberg FDR correction across primary tests
+q_vals <- p.adjust(raw_p, method = "BH")
+
+cat("\n\nFDR-corrected q values:\n")
+for (i in seq_along(delta_cols)) {
+  cat(sprintf("  %s: raw p=%.6f, q=%.6f\n",
+              delta_labels[i], raw_p[i], q_vals[i]))
+}
+```
+
+```{r table3-output}
+table3_df <- bind_rows(table3_rows)
+table3_df$q_FDR <- q_vals
+
+write_csv(table3_df, "table3_group_comparisons.csv")
+
+table3_df %>%
+  mutate(
+    FTD = sprintf("%.6f +/- %.6f", FTD_mean, FTD_sd),
+    PPD = sprintf("%.6f +/- %.6f", PPD_mean, PPD_sd),
+    `Hedges' g (95% CI)` = sprintf("%.2f (%.2f, %.2f)",
+                                    Hedges_g, g_CI_lo, g_CI_hi),
+    `Primary p` = ifelse(Primary_p < 0.001, "<0.001",
+                         sprintf("%.4f", Primary_p)),
+    q = ifelse(q_FDR < 0.001, "<0.001", sprintf("%.4f", q_FDR))
+  ) %>%
+  select(Measure, FTD, PPD, Primary_test, `Primary p`, q,
+         `Hedges' g (95% CI)`) %>%
+  gt() %>%
+  tab_header(title = "Table 3. Group comparisons of annualised atrophy measures")
+```
+
+# 6b. Age-Adjusted Analysis (ANCOVA)
+
+The FTD group was significantly older at baseline. ANCOVA models assess
+whether diagnostic group differences persist after adjusting for age.
+
+- **Model 1**: delta ~ Dx_group + age_at_baseline
+- **Model 2**: delta ~ Dx_group + age_at_baseline + years_between
+
+```{r ancova-model1}
+cat("=== ANCOVA: Group differences controlling for age at baseline ===\n\n")
+
+cat("Age at baseline scan by group:\n")
+delta_df %>%
+  group_by(Dx_group_final) %>%
+  summarise(n = n(), mean_age = mean(age_at_baseline, na.rm = TRUE),
+            sd_age = sd(age_at_baseline, na.rm = TRUE),
+            .groups = "drop") %>%
+  print()
+
+age_t <- t.test(age_at_baseline ~ Dx_group_final, data = delta_df)
+cat(sprintf("Group age difference: t=%.2f, p=%.4f\n\n",
+            age_t$statistic, age_t$p.value))
+
+ancova_m1 <- data.frame(
+  Measure = character(), beta_Dx = numeric(), t_Dx = numeric(),
+  p_Dx = numeric(), beta_age = numeric(), t_age = numeric(),
+  p_age = numeric(), adj_R2 = numeric(), F_stat = numeric(),
+  p_F = numeric(), stringsAsFactors = FALSE
+)
+
+for (i in seq_along(delta_cols)) {
+  col <- delta_cols[i]
+  model <- lm(as.formula(paste0(col, " ~ Dx_group_final + age_at_baseline")),
+               data = delta_df)
+  s <- summary(model)
+  coefs <- s$coefficients
+  dx_row <- grep("Dx_group_final", rownames(coefs))
+  age_row <- grep("age_at_baseline", rownames(coefs))
+  f_stat <- s$fstatistic
+  p_f <- pf(f_stat[1], f_stat[2], f_stat[3], lower.tail = FALSE)
+
+  cat(sprintf("\n%s ~ Dx + Age (Model 1):\n", delta_labels[i]))
+  cat(sprintf("  Dx: beta=%.6f, t=%.3f, p=%.4f\n",
+              coefs[dx_row, "Estimate"], coefs[dx_row, "t value"],
+              coefs[dx_row, "Pr(>|t|)"]))
+  cat(sprintf("  Age: beta=%.6f, t=%.3f, p=%.4f\n",
+              coefs[age_row, "Estimate"], coefs[age_row, "t value"],
+              coefs[age_row, "Pr(>|t|)"]))
+  cat(sprintf("  Adj R2=%.3f, F=%.2f, p=%.6f\n",
+              s$adj.r.squared, f_stat[1], p_f))
+
+  ancova_m1 <- rbind(ancova_m1, data.frame(
+    Measure = delta_labels[i],
+    beta_Dx = coefs[dx_row, "Estimate"],
+    t_Dx = coefs[dx_row, "t value"],
+    p_Dx = coefs[dx_row, "Pr(>|t|)"],
+    beta_age = coefs[age_row, "Estimate"],
+    t_age = coefs[age_row, "t value"],
+    p_age = coefs[age_row, "Pr(>|t|)"],
+    adj_R2 = s$adj.r.squared,
+    F_stat = as.numeric(f_stat[1]),
+    p_F = p_f, stringsAsFactors = FALSE
+  ))
+}
+
+ancova_m1$q_Dx <- p.adjust(ancova_m1$p_Dx, method = "BH")
+cat("\nModel 1 FDR-corrected q for Dx:\n")
+for (i in seq_along(delta_cols)) {
+  cat(sprintf("  %s: q=%.4f\n", ancova_m1$Measure[i], ancova_m1$q_Dx[i]))
+}
+```
+
+```{r ancova-model2}
+# Model 2: additionally control for imaging interval
+cat("\n=== Model 2: Dx + Age + Imaging Interval ===\n")
+
+ancova_m2 <- data.frame(
+  Measure = character(), beta_Dx = numeric(), t_Dx = numeric(),
+  p_Dx = numeric(), beta_age = numeric(), t_age = numeric(),
+  p_age = numeric(), beta_interval = numeric(),
+  t_interval = numeric(), p_interval = numeric(),
+  adj_R2 = numeric(), stringsAsFactors = FALSE
+)
+
+for (i in seq_along(delta_cols)) {
+  col <- delta_cols[i]
+  model <- lm(as.formula(
+    paste0(col, " ~ Dx_group_final + age_at_baseline + years_between")),
+    data = delta_df)
+  s <- summary(model)
+  coefs <- s$coefficients
+  dx_row <- grep("Dx_group_final", rownames(coefs))
+  age_row <- grep("age_at_baseline", rownames(coefs))
+  int_row <- grep("years_between", rownames(coefs))
+
+  cat(sprintf("\n%s ~ Dx + Age + Interval (Model 2):\n", delta_labels[i]))
+  cat(sprintf("  Dx: beta=%.6f, t=%.3f, p=%.4f\n",
+              coefs[dx_row, "Estimate"], coefs[dx_row, "t value"],
+              coefs[dx_row, "Pr(>|t|)"]))
+  cat(sprintf("  Age: beta=%.6f, t=%.3f, p=%.4f\n",
+              coefs[age_row, "Estimate"], coefs[age_row, "t value"],
+              coefs[age_row, "Pr(>|t|)"]))
+  cat(sprintf("  Interval: beta=%.6f, t=%.3f, p=%.4f\n",
+              coefs[int_row, "Estimate"], coefs[int_row, "t value"],
+              coefs[int_row, "Pr(>|t|)"]))
+
+  ancova_m2 <- rbind(ancova_m2, data.frame(
+    Measure = delta_labels[i],
+    beta_Dx = coefs[dx_row, "Estimate"],
+    t_Dx = coefs[dx_row, "t value"],
+    p_Dx = coefs[dx_row, "Pr(>|t|)"],
+    beta_age = coefs[age_row, "Estimate"],
+    t_age = coefs[age_row, "t value"],
+    p_age = coefs[age_row, "Pr(>|t|)"],
+    beta_interval = coefs[int_row, "Estimate"],
+    t_interval = coefs[int_row, "t value"],
+    p_interval = coefs[int_row, "Pr(>|t|)"],
+    adj_R2 = s$adj.r.squared, stringsAsFactors = FALSE
+  ))
+}
+
+ancova_m2$q_Dx <- p.adjust(ancova_m2$p_Dx, method = "BH")
+cat("\nModel 2 FDR-corrected q for Dx:\n")
+for (i in seq_along(delta_cols)) {
+  cat(sprintf("  %s: q=%.4f\n", ancova_m2$Measure[i], ancova_m2$q_Dx[i]))
+}
+```
+
+```{r ancova-interaction}
+# Test for Dx x Age interaction (differential age-related atrophy by group)
+cat("\n=== Interaction models (Dx x Age) ===\n")
+for (i in seq_along(delta_cols)) {
+  col <- delta_cols[i]
+  model_int <- lm(as.formula(
+    paste0(col, " ~ Dx_group_final * age_at_baseline")), data = delta_df)
+  s_int <- summary(model_int)
+  int_row <- grep(":", rownames(s_int$coefficients))
+  if (length(int_row) > 0) {
+    cat(sprintf("  %s: interaction beta=%.7f, p=%.4f\n",
+                delta_labels[i],
+                s_int$coefficients[int_row, "Estimate"],
+                s_int$coefficients[int_row, "Pr(>|t|)"]))
+  }
+}
+```
+
+```{r ancova-partial-eta}
+# Partial eta-squared: effect size for Dx after controlling for age
+cat("\nPartial eta-squared for Dx after age:\n")
+for (i in seq_along(delta_cols)) {
+  col <- delta_cols[i]
+  model <- lm(as.formula(
+    paste0(col, " ~ age_at_baseline + Dx_group_final")), data = delta_df)
+  a <- anova(model)
+  ss_dx <- a["Dx_group_final", "Sum Sq"]
+  ss_resid <- a["Residuals", "Sum Sq"]
+  partial_eta2 <- ss_dx / (ss_dx + ss_resid)
+  cat(sprintf("  %s: partial eta2 = %.3f, F=%.2f, p=%.4f\n",
+              delta_labels[i], partial_eta2,
+              a["Dx_group_final", "F value"],
+              a["Dx_group_final", "Pr(>F)"]))
+}
+```
+
+```{r ancova-table-output}
+write_csv(ancova_m1, "table4_ancova_model1.csv")
+write_csv(ancova_m2, "table_ancova_model2.csv")
+
+ancova_m1 %>%
+  mutate(
+    `beta (Dx)` = sprintf("%.6f", beta_Dx),
+    `t (Dx)` = sprintf("%.2f", t_Dx),
+    `p (Dx)` = ifelse(p_Dx < 0.001, "<0.001", sprintf("%.4f", p_Dx)),
+    `q (Dx)` = ifelse(q_Dx < 0.001, "<0.001", sprintf("%.4f", q_Dx)),
+    `beta (Age)` = sprintf("%.6f", beta_age),
+    `t (Age)` = sprintf("%.2f", t_age),
+    `p (Age)` = ifelse(p_age < 0.001, "<0.001", sprintf("%.3f", p_age))
+  ) %>%
+  select(Measure, `beta (Dx)`, `t (Dx)`, `p (Dx)`, `q (Dx)`,
+         `beta (Age)`, `t (Age)`, `p (Age)`) %>%
+  gt() %>%
+  tab_header(title = paste("Table 4. ANCOVA: effect of diagnosis after",
+                           "adjusting for age (Model 1)"))
+```
+
+# 7. ROC Analysis
+
+Receiver operating characteristic analysis for the best-performing measure
+(Delta(wFT/eTIV)). Three clinically relevant cutoffs are evaluated:
+
+- **Youden optimal**: maximises sensitivity + specificity - 1
+- **Rule-in**: highest sensitivity at specificity >= 90%
+- **Rule-out**: highest specificity at sensitivity >= 90%
+
+Optimism correction via stratified bootstrap (1000 replicates) provides
+internally validated estimates of AUC, sensitivity, and specificity.
+
+```{r roc-analysis}
+roc_obj <- roc(delta_df$Dx_group_final, delta_df$delta_wFT_eTIV,
+               direction = ">", levels = c("PPD", "FTD"))
+
+cat("In-sample AUC:", sprintf("%.3f", auc(roc_obj)), "\n")
+
+set.seed(42)
+auc_ci <- ci.auc(roc_obj, method = "bootstrap", boot.n = 2000,
+                  boot.stratified = TRUE)
+cat(sprintf("AUC 95%% CI (stratified bootstrap, 2000 reps): [%.3f, %.3f]\n",
+            auc_ci[1], auc_ci[3]))
+
+# Youden optimal cutoff
+youden <- coords(roc_obj, "best", best.method = "youden")
+cat(sprintf("\nYouden optimal cutoff: %.6f\n", youden$threshold))
+cat(sprintf("  Sensitivity: %.0f%%\n", youden$sensitivity * 100))
+cat(sprintf("  Specificity: %.0f%%\n", youden$specificity * 100))
+
+# All thresholds for rule-in/rule-out selection
+all_coords <- coords(roc_obj, "all",
+                      ret = c("threshold", "sensitivity", "specificity"))
+
+rule_in <- all_coords %>%
+  filter(specificity >= 0.90) %>%
+  arrange(desc(sensitivity)) %>%
+  slice(1)
+cat(sprintf("\nRule-in cutoff (spec >= 90%%): %.6f\n", rule_in$threshold))
+cat(sprintf("  Sensitivity: %.0f%%, Specificity: %.0f%%\n",
+            rule_in$sensitivity * 100, rule_in$specificity * 100))
+
+rule_out <- all_coords %>%
+  filter(sensitivity >= 0.90) %>%
+  arrange(desc(specificity)) %>%
+  slice(1)
+cat(sprintf("\nRule-out cutoff (sens >= 90%%): %.6f\n", rule_out$threshold))
+cat(sprintf("  Sensitivity: %.0f%%, Specificity: %.0f%%\n",
+            rule_out$sensitivity * 100, rule_out$specificity * 100))
+```
+
+```{r diagnostic-metrics}
+# Compute sensitivity, specificity, PPV, NPV, accuracy with Wilson CIs
+compute_metrics <- function(y_true, scores, cutoff, pos_label = "FTD") {
+  pred <- ifelse(scores <= cutoff, pos_label, "PPD")
+  tp <- sum(pred == pos_label & y_true == pos_label)
+  fp <- sum(pred == pos_label & y_true != pos_label)
+  fn <- sum(pred != pos_label & y_true == pos_label)
+  tn <- sum(pred != pos_label & y_true != pos_label)
+
+  calc_wilson <- function(x, n) {
+    if (n == 0) return(list(mean = NA, lower = NA, upper = NA))
+    w <- binom.confint(x, n, conf.level = 0.95, methods = "wilson")
+    list(mean = w$mean, lower = w$lower, upper = w$upper)
+  }
+
+  sens <- calc_wilson(tp, tp + fn)
+  spec <- calc_wilson(tn, tn + fp)
+  ppv  <- calc_wilson(tp, tp + fp)
+  npv  <- calc_wilson(tn, tn + fn)
+  acc  <- calc_wilson(tp + tn, tp + tn + fp + fn)
+
+  fmt <- function(x) {
+    sprintf("%.0f%% (%.0f%%-%.0f%%)", x$mean*100, x$lower*100, x$upper*100)
+  }
+
+  data.frame(Sensitivity = fmt(sens), Specificity = fmt(spec),
+             PPV = fmt(ppv), NPV = fmt(npv), Accuracy = fmt(acc),
+             stringsAsFactors = FALSE)
+}
+
+cutoffs <- list(
+  "Youden optimal"      = youden$threshold,
+  "Rule-in (spec>=90%)" = rule_in$threshold,
+  "Rule-out (sens>=90%)" = rule_out$threshold
+)
+
+diag_rows <- list()
+for (label in names(cutoffs)) {
+  m <- compute_metrics(delta_df$Dx_group_final,
+                       delta_df$delta_wFT_eTIV, cutoffs[[label]])
+  m$Cutoff <- label
+  m$Threshold <- sprintf("%.6f", cutoffs[[label]])
+  diag_rows[[label]] <- m
+}
+
+diag_table <- bind_rows(diag_rows) %>%
+  select(Cutoff, Threshold, everything())
+write_csv(diag_table, "table5_diagnostic_performance.csv")
+```
+
+```{r diagnostic-table-gt}
+diag_table %>%
+  gt() %>%
+  tab_header(title = "Table 5. Diagnostic performance of Delta(wFT/eTIV)")
+```
+
+```{r optimism-correction}
+# Optimism correction via stratified bootstrap
+# Harrell's method: apparent performance - test performance on original data
+set.seed(42)
+n_boot <- 1000
+
+boot_auc_app  <- boot_sens_app  <- boot_spec_app  <- numeric(n_boot)
+boot_auc_test <- boot_sens_test <- boot_spec_test <- numeric(n_boot)
+
+y_true <- delta_df$Dx_group_final
+scores <- delta_df$delta_wFT_eTIV
+n_ftd <- sum(y_true == "FTD")
+n_ppd <- sum(y_true == "PPD")
+ftd_idx <- which(y_true == "FTD")
+ppd_idx <- which(y_true == "PPD")
+
+for (b in 1:n_boot) {
+  # Stratified bootstrap sample
+  boot_idx <- c(sample(ftd_idx, n_ftd, replace = TRUE),
+                sample(ppd_idx, n_ppd, replace = TRUE))
+  boot_roc <- tryCatch(
+    roc(y_true[boot_idx], scores[boot_idx], direction = ">",
+        levels = c("PPD", "FTD"), quiet = TRUE),
+    error = function(e) NULL)
+  if (is.null(boot_roc)) { boot_auc_app[b] <- NA; next }
+
+  # Apparent performance (on bootstrap sample)
+  boot_auc_app[b] <- as.numeric(auc(boot_roc))
+  boot_youden <- coords(boot_roc, "best", best.method = "youden")
+  boot_sens_app[b] <- boot_youden$sensitivity
+  boot_spec_app[b] <- boot_youden$specificity
+
+  # Test performance (bootstrap model applied to original data)
+  boot_auc_test[b] <- as.numeric(auc(roc_obj))
+  pred_orig <- ifelse(scores <= boot_youden$threshold, "FTD", "PPD")
+  boot_sens_test[b] <- sum(pred_orig == "FTD" & y_true == "FTD") / n_ftd
+  boot_spec_test[b] <- sum(pred_orig == "PPD" & y_true == "PPD") / n_ppd
+}
+
+valid <- !is.na(boot_auc_app)
+optimism_auc  <- mean(boot_auc_app[valid]  - boot_auc_test[valid])
+optimism_sens <- mean(boot_sens_app[valid]  - boot_sens_test[valid])
+optimism_spec <- mean(boot_spec_app[valid]  - boot_spec_test[valid])
+
+insample_auc  <- as.numeric(auc(roc_obj))
+insample_sens <- youden$sensitivity
+insample_spec <- youden$specificity
+
+corrected_auc  <- insample_auc  - optimism_auc
+corrected_sens <- insample_sens - optimism_sens
+corrected_spec <- insample_spec - optimism_spec
+
+cat(sprintf("\nOptimism correction (%d stratified bootstrap replicates):\n",
+            n_boot))
+cat(sprintf("  AUC:  in-sample=%.3f, optimism=%.3f, corrected=%.3f\n",
+            insample_auc, optimism_auc, corrected_auc))
+cat(sprintf("  Sens: in-sample=%.0f%%, optimism=%.1f%%, corrected=%.0f%%\n",
+            insample_sens*100, optimism_sens*100, corrected_sens*100))
+cat(sprintf("  Spec: in-sample=%.0f%%, optimism=%.1f%%, corrected=%.0f%%\n",
+            insample_spec*100, optimism_spec*100, corrected_spec*100))
+
+optimism_df <- data.frame(
+  Metric = c("AUC", "Sensitivity (Youden)", "Specificity (Youden)"),
+  In_sample = c(sprintf("%.3f", insample_auc),
+                sprintf("%.0f%%", insample_sens * 100),
+                sprintf("%.0f%%", insample_spec * 100)),
+  Optimism = c(sprintf("%.3f", optimism_auc),
+               sprintf("%.1f%%", optimism_sens * 100),
+               sprintf("%.1f%%", optimism_spec * 100)),
+  Corrected = c(sprintf("%.3f", corrected_auc),
+                sprintf("%.0f%%", corrected_sens * 100),
+                sprintf("%.0f%%", corrected_spec * 100)),
+  stringsAsFactors = FALSE
+)
+write_csv(optimism_df, "table_optimism_corrected.csv")
+
+optimism_df %>%
+  gt() %>%
+  tab_header(title = paste("Optimism-corrected diagnostic performance",
+                           "(Youden threshold)"))
+```
+
+# 8. Figure 2
+
+2x2 layout:
+
+- **A, B**: Annualised percentage change in aFT and wFT (violin + boxplot)
+- **C, D**: Annualised Delta(aFT/eTIV) and Delta(wFT/eTIV) vs age at
+  baseline, with group-specific regression lines from ANCOVA
+
+```{r figure2-combined, fig.width=7.5, fig.height=6.5, dpi=300}
+col_ftd  <- "#E07020"; col_ppd  <- "#6A3D9A"
+fill_ftd <- "#F0A060"; fill_ppd <- "#B4A7D6"
+
+pub_theme <- theme_classic(base_size = 11) +
+  theme(
+    plot.title    = element_text(size = 11, face = "bold", hjust = 0),
+    plot.subtitle = element_text(size = 9, colour = "grey40", hjust = 0),
+    axis.title    = element_text(size = 9),
+    axis.text     = element_text(size = 9, colour = "black"),
+    axis.line     = element_line(colour = "black", linewidth = 0.4),
+    axis.ticks    = element_line(colour = "black", linewidth = 0.3),
+    legend.position = "none",
+    plot.margin = margin(8, 8, 4, 8)
+  )
+
+# --- Top row: annualised percent change (A, B) ---
+delta_df <- delta_df %>%
+  mutate(
+    pct_aFT_eTIV_per_year = delta_aFT_eTIV / (aFT_vol_tp1 / eTIV_tp1) * 100,
+    pct_wFT_eTIV_per_year = delta_wFT_eTIV / (wFT_vol_tp1 / eTIV_tp1) * 100
+  )
+
+pct_delta_cols  <- c("pct_aFT_eTIV_per_year", "pct_wFT_eTIV_per_year")
+pct_delta_labels <- c("aFT/eTIV", "wFT/eTIV")
+
+y_labels_pct <- list(
+  expression(paste("Annualised ", Delta, "(aFT / eTIV) (%/yr)")),
+  expression(paste("Annualised ", Delta, "(wFT / eTIV) (%/yr)"))
+)
+
+pct_raw_p <- numeric(2)
+pct_g <- numeric(2)
+for (i in seq_along(pct_delta_cols)) {
+  col <- pct_delta_cols[i]
+  ftd_v <- delta_df %>% filter(Dx_group_final == "FTD") %>%
+    pull(!!sym(col))
+  ppd_v <- delta_df %>% filter(Dx_group_final == "PPD") %>%
+    pull(!!sym(col))
+  pct_raw_p[i] <- wilcox.test(ftd_v, ppd_v, exact = FALSE)$p.value
+  pct_g[i] <- cohen.d(ftd_v, ppd_v, hedges.correction = TRUE)$estimate
+}
+
+plot_data_pct <- delta_df %>%
+  select(subject, Dx_group_final, all_of(pct_delta_cols)) %>%
+  pivot_longer(cols = all_of(pct_delta_cols),
+               names_to = "measure", values_to = "value") %>%
+  mutate(
+    measure = factor(measure, levels = pct_delta_cols,
+                     labels = pct_delta_labels),
+    Dx_group_final = factor(Dx_group_final, levels = c("FTD", "PPD"),
+                            labels = c("bvFTD", "Phenocopy"))
+  )
+
+box_panels <- list()
+set.seed(42)
+for (i in seq_along(pct_delta_cols)) {
+  pdata <- plot_data_pct %>% filter(measure == pct_delta_labels[i])
+  p_str <- if (pct_raw_p[i] < 0.001) "p < 0.001" else
+    sprintf("p = %.3f", pct_raw_p[i])
+  subtitle_str <- paste0(p_str, ",  g = ", sprintf("%.2f", pct_g[i]))
+
+  p <- ggplot(pdata, aes(x = Dx_group_final, y = value)) +
+    geom_violin(aes(fill = Dx_group_final), colour = NA, alpha = 0.35,
+                trim = FALSE, scale = "width", width = 0.7) +
+    geom_boxplot(aes(colour = Dx_group_final), width = 0.15,
+                 outlier.shape = NA, linewidth = 0.5,
+                 fill = "white", alpha = 0.8) +
+    geom_jitter(aes(colour = Dx_group_final), width = 0.08, alpha = 0.6,
+                size = 1.3, shape = 16) +
+    geom_hline(yintercept = 0, linetype = "dashed",
+               colour = "grey50", linewidth = 0.3) +
+    scale_fill_manual(values = c("bvFTD" = fill_ftd,
+                                  "Phenocopy" = fill_ppd)) +
+    scale_colour_manual(values = c("bvFTD" = col_ftd,
+                                    "Phenocopy" = col_ppd)) +
+    labs(title = LETTERS[i], subtitle = subtitle_str,
+         y = y_labels_pct[[i]]) +
+    pub_theme + theme(axis.title.x = element_blank())
+  box_panels[[i]] <- p
+}
+
+# --- Bottom row: age scatter plots (C, D) ---
+y_lab_scatter <- list(
+  expression(paste(Delta, "(aFT / eTIV) per year")),
+  expression(paste(Delta, "(wFT / eTIV) per year"))
+)
+
+scatter_panels <- list()
+for (i in seq_along(delta_cols)) {
+  col <- delta_cols[i]
+  p_dx  <- ancova_m1$p_Dx[i]
+  p_age <- ancova_m1$p_age[i]
+  p_str <- sprintf("Dx: p=%s, Age: p=%s",
+                    ifelse(p_dx < 0.001, "<0.001", sprintf("%.3f", p_dx)),
+                    ifelse(p_age < 0.001, "<0.001", sprintf("%.3f", p_age)))
+
+  p <- ggplot(delta_df, aes(x = age_at_baseline, y = !!sym(col),
+                              colour = Dx_group_final)) +
+    geom_point(alpha = 0.7, size = 1.8) +
+    geom_smooth(method = "lm", se = TRUE, alpha = 0.15, linewidth = 0.8) +
+    geom_hline(yintercept = 0, linetype = "dashed",
+               colour = "grey50", linewidth = 0.3) +
+    scale_colour_manual(values = c("FTD" = col_ftd, "PPD" = col_ppd),
+                        labels = c("bvFTD", "Phenocopy")) +
+    labs(title = LETTERS[i + 2], subtitle = p_str,
+         x = "Age at baseline scan (years)",
+         y = y_lab_scatter[[i]], colour = NULL) +
+    pub_theme +
+    theme(
+      legend.position = if (i == 2) c(0.75, 0.15) else "none",
+      legend.background = element_rect(fill = alpha("white", 0.8),
+                                        colour = NA),
+      legend.text = element_text(size = 8)
+    )
+  scatter_panels[[i]] <- p
+}
+
+# Combine into 2x2 layout
+fig2_combined <- (box_panels[[1]] + box_panels[[2]]) /
+                 (scatter_panels[[1]] + scatter_panels[[2]])
+fig2_combined
+
+ggsave("../figures/figure2_combined.png", fig2_combined,
+       width = 7.5, height = 6.5, dpi = 300)
+ggsave("../figures/figure2_combined.pdf", fig2_combined,
+       width = 7.5, height = 6.5)
+```
+
+# 9. Leave-One-Out Sensitivity Analysis
+
+Assess whether any single subject disproportionately influences the primary
+group comparison. Each subject is removed in turn, the Wilcoxon test is
+re-run, and cases whose removal causes p to cross 0.05 are flagged.
+
+```{r loo-analysis}
+loo_results <- list()
+
+for (col in delta_cols) {
+  label <- delta_labels[which(delta_cols == col)]
+  ftd_full <- delta_df %>% filter(Dx_group_final == "FTD") %>%
+    pull(!!sym(col))
+  ppd_full <- delta_df %>% filter(Dx_group_final == "PPD") %>%
+    pull(!!sym(col))
+  full_p <- wilcox.test(ftd_full, ppd_full, exact = FALSE)$p.value
+
+  loo_ps <- numeric(nrow(delta_df))
+  for (j in 1:nrow(delta_df)) {
+    loo <- delta_df[-j, ]
+    ftd_loo <- loo %>% filter(Dx_group_final == "FTD") %>%
+      pull(!!sym(col))
+    ppd_loo <- loo %>% filter(Dx_group_final == "PPD") %>%
+      pull(!!sym(col))
+    loo_ps[j] <- wilcox.test(ftd_loo, ppd_loo, exact = FALSE)$p.value
+  }
+
+  influential <- which(
+    (full_p < 0.05 & loo_ps >= 0.05) | (full_p >= 0.05 & loo_ps < 0.05)
+  )
+
+  cat(sprintf("\n%s: full p=%.4f, LOO p range [%.4f, %.4f]\n",
+              label, full_p, min(loo_ps), max(loo_ps)))
+  if (length(influential) > 0) {
+    cat("  Influential subjects (removal crosses p=0.05):\n")
+    for (idx in influential) {
+      cat(sprintf("    %s (%s): LOO p=%.4f\n",
+                  delta_df$subject[idx],
+                  delta_df$Dx_group_final[idx], loo_ps[idx]))
+    }
+  } else {
+    cat("  No influential subjects\n")
+  }
+
+  loo_results[[col]] <- data.frame(
+    subject = delta_df$subject,
+    group = delta_df$Dx_group_final,
+    loo_p = loo_ps,
+    influential = seq_len(nrow(delta_df)) %in% influential
+  )
+}
+```
+
+# 10. Save Outputs
+
+```{r save-outputs}
+write_csv(delta_df, "delta_data.csv")
+
+cat("\n=== OUTPUT FILES ===\n")
+cat("table3_group_comparisons.csv      Table 3: primary group comparisons\n")
+cat("table4_ancova_model1.csv          Table 4: ANCOVA Model 1\n")
+cat("table_ancova_model2.csv           ANCOVA Model 2\n")
+cat("table5_diagnostic_performance.csv Table 5: diagnostic metrics\n")
+cat("table_optimism_corrected.csv      Optimism-corrected performance\n")
+cat("delta_data.csv                    Subject-level annualised change\n")
+cat("../figures/figure2_combined.png   Figure 2 (PNG)\n")
+cat("../figures/figure2_combined.pdf   Figure 2 (PDF)\n")
+```
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

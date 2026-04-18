@@ -1,0 +1,32 @@
+# Data files (not shared -- see data/README.md)
+data/*.csv
+data/*.tsv
+data/*.xlsx
+data/*.xls
+data/*.rds
+data/*.RData
+
+# R outputs
+*.html
+analysis/*.html
+
+# Generated analysis outputs
+analysis/*_results.csv
+analysis/delta_data.csv
+analysis/table*.csv
+analysis/ancova_results.json
+
+# R session
+.Rhistory
+.Rproj.user
+.RData
+*.Rproj
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
